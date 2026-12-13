@@ -52,18 +52,16 @@ on and connected to the internet. The bot uses about 50 MB of memory and almost 
 
 DGX OS is Ubuntu-based and comes with Python 3.12, which works. All the libraries are pure Python, so the Spark's ARM processor makes no difference.
 
-### 1. Download the code (the repository is private)
+### 1. Download the code
+
+The repository is public, so no GitHub login is needed:
 
 ```bash
 sudo apt update
-sudo apt install -y gh git python3-venv
-gh auth login                 # choose GitHub.com → HTTPS → log in with a web browser
-gh repo clone ameenkareem/attendance-bot ~/attendance-bot
+sudo apt install -y git python3-venv
+git clone https://github.com/ameenkareem/attendance-bot ~/attendance-bot
 cd ~/attendance-bot
 ```
-
-> If `gh` is not available, make a GitHub *fine-grained personal access token* with read-only access to this repository.
-> Then run `git clone https://github.com/ameenkareem/attendance-bot ~/attendance-bot` and use the token as the password.
 
 ### 2. Install the Python libraries
 
@@ -93,7 +91,9 @@ Fill in the values below. In `nano`, press Ctrl+O then Enter to save, and Ctrl+X
 | `STEP_TIMEOUT_MIN` | Minutes allowed between sharing the location and sending the selfie (default 5). |
 | `DATA_DIR` | Where the database and photos are saved (default `data`, inside the bot folder). |
 
-**Never upload `.env` to GitHub.** It contains the bot token, and `.gitignore` already keeps it out.
+**Never upload `.env` to GitHub.** It contains the bot token, and this repository is **public**: anyone with the token
+can control the bot. `.gitignore` already keeps `.env` out. If the token ever leaks, send `/revoke` to @BotFather,
+put the new token in `.env` and restart the bot.
 
 ### 4. Test it once by hand
 
