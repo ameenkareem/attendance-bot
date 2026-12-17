@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Attendance{% endblock %} · Attendance</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --ink: #1d2433; --muted: #667085; --line: #e4e7ec;
+    --brand: #2557d6; --brand-ink: #fff;
+    --green: #e3f4e8; --green-ink: #19692f; --blue: #e4ecfb; --blue-ink: #1e4aa8;
+    --purple: #efe8fb; --purple-ink: #5b2ea6; --amber: #fdf1dc; --amber-ink: #8a5300;
+    --red: #fde6e4; --red-ink: #b42318; --grey: #eef0f3; --grey-ink: #475467;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--ink); }
+  a { color: var(--brand); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header { background: var(--card); border-bottom: 1px solid var(--line); }
+  .bar { display: flex; align-items: center; gap: 4px; padding: 0 16px; max-width: 1600px;
+         margin: 0 auto; flex-wrap: wrap; }
+  .logo { font-weight: 700; margin-right: 16px; padding: 12px 0; }
+  nav a { display: inline-block; padding: 14px 12px; color: var(--muted); border-bottom: 2px solid transparent; }
+  nav a.on { color: var(--ink); border-bottom-color: var(--brand); font-weight: 600; }
+  nav a:hover { text-decoration: none; color: var(--ink); }
+  .spacer { flex: 1; }
+  main { padding: 20px 16px 60px; max-width: 1600px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+  .btn { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border-radius: 8px;
+         border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer;
+         font: inherit; white-space: nowrap; }
+  .btn:hover { background: var(--grey); text-decoration: none; }
+  .btn.primary { background: var(--brand); color: var(--brand-ink); border-color: var(--brand); }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.primary:disabled { opacity: .5; cursor: default; filter: none; }
+  .btn.small { padding: 4px 8px; font-size: 13px; }
+  .btn.danger { color: var(--red-ink); }
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
+  .flash { padding: 10px 14px; border-radius: 8px; margin-bottom: 10px; }
+  .flash.ok { background: var(--green); color: var(--green-ink); }
+  .flash.warn { background: var(--amber); color: var(--amber-ink); }
+  .flash.error { background: var(--red); color: var(--red-ink); }
+  .chip { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .s-on_time { background: var(--green); color: var(--green-ink); }
+  .s-late { background: var(--amber); color: var(--amber-ink); }
+  .s-absent { background: var(--red); color: var(--red-ink); }
+  .s-due { background: var(--blue); color: var(--blue-ink); }
+  .s-extra { background: var(--purple); color: var(--purple-ink); }
+  .s-upcoming, .s-off { background: var(--grey); color: var(--grey-ink); }
+  table.list { width: 100%; border-collapse: collapse; }
+  table.list th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600;
+                  padding: 10px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  table.list td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  table.list tr:last-child td { border-bottom: 0; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  input[type=text], input[type=password], input[type=date], select {
+    font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); }
+  .table-wrap { overflow-x: auto; }
+</style>
+{% block head %}{% endblock %}
+</head>
+<body>
+{% if session.ok %}
+<header><div class="bar">
+  <span class="logo">🕒 Attendance</span>
+  <nav>
+    <a href="{{ url_for('day') }}" class="{{ 'on' if request.endpoint == 'day' }}">Today</a>
+    <a href="{{ url_for('rota_page') }}" class="{{ 'on' if request.endpoint == 'rota_page' }}">Rota</a>
+    <a href="{{ url_for('staff') }}" class="{{ 'on' if request.endpoint == 'staff' }}">Staff</a>
+  </nav>
+  <span class="spacer"></span>
+  <a class="muted" href="{{ url_for('logout') }}">Log out</a>
+</div></header>
+{% endif %}
+<main>
+  {% for cat, msg in get_flashed_messages(with_categories=true) %}
+    <div class="flash {{ cat }}">{{ msg }}</div>
+  {% endfor %}
+  {% block body %}{% endblock %}
+</main>
+{% block scripts %}{% endblock %}
+</body>
+</html>

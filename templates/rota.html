@@ -1,0 +1,326 @@
+{% extends "base.html" %}
+{% block title %}Rota {{ label }}{% endblock %}
+{% block head %}
+<style>
+  .palette { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 10px 12px; margin-bottom: 12px; }
+  .palette .p { padding: 5px 10px; border-radius: 8px; border: 1px solid var(--line); cursor: pointer;
+                font: inherit; font-size: 13px; background: #fff; }
+  .palette .p.on { outline: 2px solid var(--brand); outline-offset: 1px; }
+  .palette input { width: 130px; padding: 5px 8px; font-size: 13px; }
+  .hint { font-size: 12px; color: var(--muted); margin-left: 6px; }
+  #status { font-size: 13px; color: var(--muted); }
+  #status.dirty { color: var(--amber-ink); font-weight: 600; }
+
+  .grid-wrap { overflow: auto; max-height: calc(100vh - 230px); }
+  table.grid { border-collapse: separate; border-spacing: 0; font-size: 13px; }
+  .grid th, .grid td { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 0; background: #fff; }
+  .grid thead th { position: sticky; top: 0; z-index: 2; background: #f0f3f8; font-weight: 600;
+                   padding: 4px 2px; text-align: center; line-height: 1.2; }
+  .grid thead th .dow { display: block; font-weight: 400; font-size: 11px; color: var(--muted); }
+  .grid thead th.we { background: #e8ebf1; }
+  .grid thead th.td { background: var(--brand); color: #fff; }
+  .grid thead th.td .dow { color: #dfe7ff; }
+  .grid .stick { position: sticky; z-index: 1; }
+  .grid thead .stick { z-index: 3; }
+  .grid .c0 { left: 0; width: 44px; min-width: 44px; }
+  .grid .c1 { left: 44px; width: 190px; min-width: 190px; box-shadow: 2px 0 0 var(--line); }
+  .grid input { border: 0; width: 100%; height: 30px; padding: 0 6px; font: inherit; background: transparent;
+                color: inherit; outline: none; }
+  .grid input:focus { box-shadow: inset 0 0 0 2px var(--brand); background: #fff; }
+  .grid td.day { width: 96px; min-width: 96px; }
+  .grid td.day input { text-align: center; padding: 0 2px; cursor: cell; }
+  .grid td.we { background: #fafbfc; }
+  .grid td.meta input { min-width: 120px; }
+  .grid td.code input { text-align: center; }
+  .grid td.del { width: 30px; text-align: center; }
+  .grid td.del button { border: 0; background: none; cursor: pointer; color: var(--muted); font-size: 16px; }
+  .grid td.del button:hover { color: var(--red-ink); }
+  .grid tfoot td { background: #f0f3f8; text-align: center; font-weight: 600; padding: 6px 2px; position: sticky; bottom: 0; }
+  .grid tfoot td.stick { z-index: 2; }
+  .v-am { background: var(--green) !important; color: var(--green-ink); }
+  .v-pm { background: var(--blue) !important; color: var(--blue-ink); }
+  .v-night { background: var(--purple) !important; color: var(--purple-ink); }
+  .v-off { background: var(--grey) !important; color: var(--grey-ink); }
+  .v-dash { color: #b0b6c0; }
+  .v-label { background: var(--amber) !important; color: var(--amber-ink); }
+  body.painting .grid td.day input { cursor: copy; }
+  .empty { padding: 26px; text-align: center; }
+  @media (max-width: 700px) {
+    .grid .c1 { width: 120px; min-width: 120px; }
+    .grid td.meta input { min-width: 90px; }
+    .grid-wrap { max-height: none; }
+  }
+  .legend span { display: inline-block; padding: 1px 8px; border-radius: 6px; margin-left: 4px; font-size: 12px; }
+</style>
+{% endblock %}
+{% block body %}
+<div class="toolbar">
+  <a class="btn" href="{{ url_for('rota_page', month=prev) }}" data-nav>◀</a>
+  <h1>Rota · {{ label }}</h1>
+  <a class="btn" href="{{ url_for('rota_page', month=next) }}" data-nav>▶</a>
+  <span style="flex:1"></span>
+  <form method="post" action="{{ url_for('rota_upload') }}" enctype="multipart/form-data" id="upForm">
+    <input type="hidden" name="month" value="{{ month }}">
+    <input type="file" name="file" accept=".xlsx" id="upFile" hidden>
+    <button type="button" class="btn" id="upBtn">⬆ Upload Excel</button>
+  </form>
+  <a class="btn" href="{{ url_for('rota_export', month=month) }}">⬇ Download Excel</a>
+  <span id="status">Saved</span>
+  <button class="btn primary" id="saveBtn" disabled>💾 Save</button>
+</div>
+
+<div class="card palette">
+  <b style="font-size:13px">Fill:</b>
+  <button class="p on" data-v="" title="Type in cells normally">✏️ Type</button>
+  <span id="presets"></span>
+  <input type="text" id="custom" placeholder="other e.g. 10-18">
+  <span class="hint">Pick a shift, then click or drag over cells. You can also type (<code>9-17</code>, <code>off</code>) or paste a block from Excel.</span>
+  <span class="legend hint">
+    <span class="v-am">morning</span><span class="v-pm">afternoon</span><span class="v-night">night</span><span class="v-off">Off</span><span class="v-label">leave / other</span>
+  </span>
+</div>
+
+<div class="card grid-wrap" id="wrap"></div>
+<div style="margin-top:10px"><button class="btn" id="addRow">＋ Add person</button></div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const DATA = {{ data|tojson }};
+const SAVE_URL = "{{ url_for('rota_save') }}";
+const FIELDS = ["code", "name", "designation", "location"];
+let rows = DATA.rows;
+let dirty = false, paint = null, painting = false, rendering = false;
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+// --- values ---------------------------------------------------------------
+const SHIFT = /^\s*(\d{1,2})[:.](\d{2})\s*(?:-|–|—|to)\s*(\d{1,2})[:.](\d{2})\s*$/i;
+const SHORT = /^\s*(\d{1,2})\s*(?:-|–|—|to)\s*(\d{1,2})\s*$/i;
+const p2 = n => String(n % 24).padStart(2, "0");
+function norm(v) {
+  v = String(v ?? "").replace(/\s+/g, " ").trim();
+  let m;
+  if ((m = v.match(SHIFT)) && +m[1] <= 24 && +m[3] <= 24 && +m[2] < 60 && +m[4] < 60)
+    return `${p2(+m[1])}:${m[2]} - ${p2(+m[3])}:${m[4]}`;
+  if ((m = v.match(SHORT)) && +m[1] <= 24 && +m[2] <= 24) return `${p2(+m[1])}:00 - ${p2(+m[2])}:00`;
+  if (["-", "–", "—"].includes(v)) return "-";
+  if (["off", "day off", "weekly off", "w/o", "wo", "rest"].includes(v.toLowerCase())) return "Off";
+  return v.slice(0, 30);
+}
+function cls(v) {
+  if (!v) return "";
+  const m = v.match(SHIFT);
+  if (m) { const h = +m[1]; return h >= 5 && h < 12 ? "v-am" : h >= 12 && h < 18 ? "v-pm" : "v-night"; }
+  if (v === "Off") return "v-off";
+  if (v === "-") return "v-dash";
+  return "v-label";
+}
+const working = v => SHIFT.test(v || "");
+
+// --- render ---------------------------------------------------------------
+// Replacing the grid fires "focusout" on the old focused cell; `rendering` makes
+// the focusout handler ignore it so it cannot overwrite the new state.
+function render() {
+  rendering = true;
+  try { draw(); } finally { rendering = false; }
+}
+function draw() {
+  const wrap = $("#wrap");
+  if (!rows.length) {
+    wrap.innerHTML = `<div class="empty"><p><b>No rota for {{ label }} yet.</b></p>
+      ${DATA.prevRows.length ? `<p><button class="btn primary" id="copyPrev">Copy the ${DATA.prevRows.length} people from ${esc(DATA.prevLabel)}</button></p>` : ""}
+      <p class="muted">or <a href="#" id="upLink">upload an Excel file</a>, or click <b>＋ Add person</b> below.</p></div>`;
+    $("#copyPrev")?.addEventListener("click", () => {
+      rows = DATA.prevRows.map(r => ({...r, cells: {}})); setDirty(); render(); });
+    $("#upLink").addEventListener("click", e => { e.preventDefault(); $("#upFile").click(); });
+    return;
+  }
+  let h = `<table class="grid"><thead><tr>
+    <th class="stick c0">ID</th><th class="stick c1">Name</th><th>Designation</th><th>Location</th>`;
+  for (const d of DATA.days)
+    h += `<th class="${d.weekend ? "we" : ""} ${d.today ? "td" : ""}">${d.num}<span class="dow">${d.dow}</span></th>`;
+  h += `<th></th></tr></thead><tbody>`;
+  rows.forEach((r, i) => {
+    h += `<tr>
+      <td class="stick c0 code"><input data-r="${i}" data-f="code" value="${esc(r.code)}"></td>
+      <td class="stick c1"><input data-r="${i}" data-f="name" value="${esc(r.name)}" placeholder="Name"></td>
+      <td class="meta"><input data-r="${i}" data-f="designation" value="${esc(r.designation)}"></td>
+      <td class="meta"><input data-r="${i}" data-f="location" value="${esc(r.location)}"></td>`;
+    DATA.days.forEach((d, j) => {
+      const v = r.cells[d.iso] || "";
+      h += `<td class="day ${d.weekend ? "we" : ""} ${cls(v)}"><input data-r="${i}" data-d="${j}" value="${esc(v)}"></td>`;
+    });
+    h += `<td class="del"><button title="Remove from this month" data-del="${i}">×</button></td></tr>`;
+  });
+  h += `</tbody><tfoot><tr><td class="stick c0"></td><td class="stick c1" style="text-align:left;padding-left:8px">Working</td><td></td><td></td>`;
+  DATA.days.forEach((d, j) => h += `<td id="cnt${j}"></td>`);
+  h += `<td></td></tr></tfoot></table>`;
+  wrap.innerHTML = h;
+  counts();
+}
+function counts() {
+  DATA.days.forEach((d, j) => {
+    const el = document.getElementById("cnt" + j);
+    if (el) el.textContent = rows.filter(r => working(r.cells[d.iso])).length;
+  });
+}
+function setCell(i, j, v) {
+  v = norm(v);
+  const iso = DATA.days[j].iso;
+  if (v) rows[i].cells[iso] = v; else delete rows[i].cells[iso];
+  const inp = $(`input[data-r="${i}"][data-d="${j}"]`);
+  if (inp) { inp.value = v; inp.parentElement.className = `day ${DATA.days[j].weekend ? "we" : ""} ${cls(v)}`; }
+}
+function setDirty(on = true) {
+  dirty = on;
+  const st = $("#status");
+  st.textContent = on ? "Unsaved changes" : "Saved";
+  st.className = on ? "dirty" : "";
+  $("#saveBtn").disabled = !on;
+}
+
+// --- palette --------------------------------------------------------------
+function buildPalette() {
+  $("#presets").innerHTML = DATA.presets.map(v =>
+    `<button class="p ${cls(v)}" data-v="${esc(v)}">${esc(v)}</button>`).join(" ");
+}
+function choose(v, btn) {
+  paint = v === "" ? null : v;
+  document.querySelectorAll(".palette .p").forEach(b => b.classList.toggle("on", b === btn));
+  document.body.classList.toggle("painting", paint !== null);
+}
+document.addEventListener("click", e => {
+  const b = e.target.closest(".palette .p");
+  if (b) choose(b.dataset.v, b);
+});
+$("#custom").addEventListener("change", e => {
+  const v = norm(e.target.value);
+  if (!v) return;
+  if (!DATA.presets.includes(v)) { DATA.presets.unshift(v); buildPalette(); }
+  e.target.value = "";
+  choose(v, $(`.palette .p[data-v="${CSS.escape(v)}"]`));
+});
+
+// --- grid events ----------------------------------------------------------
+const wrap = $("#wrap");
+wrap.addEventListener("mousedown", e => {
+  const inp = e.target.closest("td.day input");
+  if (!inp || paint === null) return;
+  e.preventDefault();
+  painting = true;
+  setCell(+inp.dataset.r, +inp.dataset.d, paint); setDirty(); counts();
+});
+wrap.addEventListener("mouseover", e => {
+  if (!painting) return;
+  const inp = e.target.closest("td.day input");
+  if (inp) { setCell(+inp.dataset.r, +inp.dataset.d, paint); counts(); }
+});
+document.addEventListener("mouseup", () => painting = false);
+wrap.addEventListener("touchstart", e => {   // tap to paint on phones
+  const inp = e.target.closest("td.day input");
+  if (!inp || paint === null) return;
+  e.preventDefault();
+  setCell(+inp.dataset.r, +inp.dataset.d, paint); setDirty(); counts();
+}, {passive: false});
+
+wrap.addEventListener("input", e => {
+  const t = e.target, i = +t.dataset.r;
+  if (t.dataset.f) rows[i][t.dataset.f] = t.value;
+  else if (t.dataset.d !== undefined) {
+    const iso = DATA.days[+t.dataset.d].iso;
+    if (t.value.trim()) rows[i].cells[iso] = t.value; else delete rows[i].cells[iso];
+  }
+  setDirty();
+});
+wrap.addEventListener("focusin", e => {      // like Excel: typing replaces the cell
+  const t = e.target;
+  if (t.dataset && t.dataset.d !== undefined) setTimeout(() => t.select(), 0);
+});
+wrap.addEventListener("focusout", e => {
+  const t = e.target;
+  if (rendering || !t.isConnected) return;
+  if (t.dataset && t.dataset.d !== undefined) { setCell(+t.dataset.r, +t.dataset.d, t.value); counts(); }
+});
+wrap.addEventListener("keydown", e => {
+  const t = e.target;
+  if (!t.dataset || t.dataset.r === undefined) return;
+  const i = +t.dataset.r;
+  const sel = t.dataset.f ? `[data-f="${t.dataset.f}"]` : `[data-d="${t.dataset.d}"]`;
+  let target = null;
+  if (e.key === "Enter" || e.key === "ArrowDown") target = $(`input[data-r="${i + 1}"]${sel}`);
+  if (e.key === "ArrowUp") target = $(`input[data-r="${i - 1}"]${sel}`);
+  if (target) { e.preventDefault(); target.focus(); target.select(); }
+});
+wrap.addEventListener("click", e => {
+  const b = e.target.closest("[data-del]");
+  if (!b) return;
+  const r = rows[+b.dataset.del];
+  if (confirm(`Remove ${r.name || "this row"} from ${DATA.month}?`)) {
+    rows.splice(+b.dataset.del, 1); setDirty(); render();
+  }
+});
+// Paste a block copied from Excel / Google Sheets
+wrap.addEventListener("paste", e => {
+  const t = e.target;
+  if (!t.dataset || t.dataset.r === undefined) return;
+  const text = (e.clipboardData || window.clipboardData).getData("text");
+  if (!/[\t\n]/.test(text.trim())) return;        // single value: normal paste
+  e.preventDefault();
+  const cols = [...FIELDS, ...DATA.days.map((d, j) => j)];
+  const c0 = t.dataset.f ? FIELDS.indexOf(t.dataset.f) : FIELDS.length + +t.dataset.d;
+  const r0 = +t.dataset.r;
+  const lines = text.replace(/\r/g, "").replace(/\n$/, "").split("\n");
+  lines.forEach((line, di) => {
+    const ri = r0 + di;
+    while (rows.length <= ri) rows.push({staff_id: null, code: String(rows.length + 1), name: "", designation: "", location: "", cells: {}});
+    line.split("\t").forEach((val, dc) => {
+      const col = cols[c0 + dc];
+      if (col === undefined) return;
+      if (typeof col === "string") rows[ri][col] = val.trim();
+      else { const v = norm(val); if (v) rows[ri].cells[DATA.days[col].iso] = v; else delete rows[ri].cells[DATA.days[col].iso]; }
+    });
+  });
+  setDirty(); render();
+});
+
+$("#addRow").addEventListener("click", () => {
+  rows.push({staff_id: null, code: String(rows.length + 1), name: "", designation: "", location: "", cells: {}});
+  setDirty(); render();
+  $(`input[data-r="${rows.length - 1}"][data-f="name"]`)?.focus();
+});
+
+// --- save / upload --------------------------------------------------------
+async function save() {
+  const btn = $("#saveBtn");
+  btn.disabled = true; btn.textContent = "Saving…";
+  try {
+    const res = await fetch(SAVE_URL, {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({month: DATA.month, rows})});
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || "Save failed");
+    rows = out.rows; render(); setDirty(false);
+    if (out.warnings?.length) alert("Saved.\n\n" + out.warnings.join("\n"));
+  } catch (err) {
+    alert("Not saved: " + err.message); setDirty(true);
+  } finally { btn.textContent = "💾 Save"; }
+}
+$("#saveBtn").addEventListener("click", save);
+document.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); if (dirty) save(); }
+  if (e.key === "Escape") choose("", $('.palette .p[data-v=""]'));
+});
+$("#upBtn").addEventListener("click", () => $("#upFile").click());
+$("#upFile").addEventListener("change", () => {
+  if (!$("#upFile").files.length) return;
+  if (confirm("Upload this file? Each month in it replaces that month's rota here.")) {
+    dirty = false; $("#upForm").submit();
+  } else $("#upFile").value = "";
+});
+window.addEventListener("beforeunload", e => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+
+buildPalette();
+render();
+</script>
+{% endblock %}

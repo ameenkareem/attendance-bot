@@ -1,3 +1,6 @@
 python-telegram-bot==21.*
 python-dotenv>=1.0
 tzdata
+openpyxl>=3.1
+flask>=3.0
+waitress>=3.0

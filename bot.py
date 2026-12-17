@@ -3,19 +3,15 @@ Employee attendance Telegram bot.
 
 Employees tap "Check In" / "Check Out", share their live GPS location and send a
 selfie. The bot stores the server time (not the phone's), the coordinates, the
-distance from the office and the photo, and forwards each event to the admins.
+distance from the office and the photo, compares it with the monthly rota
+(late / left early), and forwards each event to the admins.
 """
-import csv
+import html
 import io
 import logging
 import math
-import os
-import sqlite3
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
-from zoneinfo import ZoneInfo
 
-from dotenv import load_dotenv
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -32,35 +28,18 @@ from telegram.ext import (
     filters,
 )
 
-# --------------------------------------------------------------------------- #
-# Configuration
-# --------------------------------------------------------------------------- #
-load_dotenv()
-
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
-TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Dubai"))
-DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
-PHOTO_DIR = DATA_DIR / "photos"
-DB_PATH = DATA_DIR / "attendance.db"
-
-
-def _float_env(name):
-    v = os.getenv(name, "").strip()
-    return float(v) if v else None
-
-
-OFFICE_LAT = _float_env("OFFICE_LAT")
-OFFICE_LON = _float_env("OFFICE_LON")
-OFFICE_RADIUS_M = _float_env("OFFICE_RADIUS_M") or 200.0
-# true  -> refuse check-in/out outside the radius
-# false -> accept it but flag it ⚠️ for the admin
-GEOFENCE_STRICT = os.getenv("GEOFENCE_STRICT", "false").lower() in ("1", "true", "yes")
-STEP_TIMEOUT = timedelta(minutes=int(os.getenv("STEP_TIMEOUT_MIN", "5")))
+import attendance
+import rota
+from config import (
+    ADMIN_IDS, BOT_TOKEN, GEOFENCE_STRICT, OFFICE_LAT, OFFICE_LON, OFFICE_RADIUS_M,
+    PHOTO_DIR, STEP_TIMEOUT, TZ, UPLOAD_DIR, DASHBOARD_PORT,
+)
+from db import connect as db, init_db
 
 BTN_IN = "✅ Check In"
 BTN_OUT = "🏁 Check Out"
 BTN_STATUS = "📋 My Status"
+BTN_SCHEDULE = "📅 My Schedule"
 BTN_CANCEL = "❌ Cancel"
 BTN_LOCATION = "📍 Send my location"
 
@@ -68,46 +47,10 @@ logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", le
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("attendance")
 
+
 # --------------------------------------------------------------------------- #
-# Database
+# Helpers
 # --------------------------------------------------------------------------- #
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS employees (
-    user_id    INTEGER PRIMARY KEY,
-    full_name  TEXT NOT NULL,
-    username   TEXT,
-    status     TEXT NOT NULL DEFAULT 'pending',   -- pending | approved | blocked
-    created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS shifts (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id        INTEGER NOT NULL REFERENCES employees(user_id),
-    in_time        TEXT NOT NULL,      -- UTC ISO-8601
-    in_lat         REAL, in_lon REAL, in_accuracy REAL,
-    in_distance_m  REAL, in_outside INTEGER DEFAULT 0,
-    in_photo       TEXT, in_photo_id TEXT,
-    out_time       TEXT,
-    out_lat        REAL, out_lon REAL, out_accuracy REAL,
-    out_distance_m REAL, out_outside INTEGER DEFAULT 0,
-    out_photo      TEXT, out_photo_id TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_shifts_user ON shifts(user_id, in_time);
-CREATE INDEX IF NOT EXISTS idx_shifts_time ON shifts(in_time);
-"""
-
-
-def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def init_db():
-    PHOTO_DIR.mkdir(parents=True, exist_ok=True)
-    with db() as conn:
-        conn.executescript(SCHEMA)
-
-
 def get_employee(user_id):
     with db() as conn:
         return conn.execute("SELECT * FROM employees WHERE user_id=?", (user_id,)).fetchone()
@@ -126,19 +69,12 @@ def set_status(user_id, status):
         conn.execute("UPDATE employees SET status=? WHERE user_id=?", (status, user_id))
 
 
-# --------------------------------------------------------------------------- #
-# Helpers
-# --------------------------------------------------------------------------- #
 def utcnow():
     return datetime.now(timezone.utc)
 
 
-def local(ts_iso):
-    return datetime.fromisoformat(ts_iso).astimezone(TZ)
-
-
 def fmt(ts_iso, with_date=True):
-    return local(ts_iso).strftime("%d %b %Y, %H:%M" if with_date else "%H:%M")
+    return attendance.local(ts_iso).strftime("%d %b %Y, %H:%M" if with_date else "%H:%M")
 
 
 def fmt_duration(td):
@@ -146,8 +82,8 @@ def fmt_duration(td):
     return f"{mins // 60}h {mins % 60:02d}m"
 
 
-def maps_link(lat, lon):
-    return f"https://maps.google.com/?q={lat:.6f},{lon:.6f}" if lat is not None else ""
+def fmt_minutes(m):
+    return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m} min"
 
 
 def distance_m(lat1, lon1, lat2, lon2):
@@ -160,7 +96,7 @@ def distance_m(lat1, lon1, lat2, lon2):
 
 
 def main_menu():
-    return ReplyKeyboardMarkup([[BTN_IN, BTN_OUT], [BTN_STATUS]], resize_keyboard=True)
+    return ReplyKeyboardMarkup([[BTN_IN, BTN_OUT], [BTN_STATUS, BTN_SCHEDULE]], resize_keyboard=True)
 
 
 def location_kb():
@@ -192,8 +128,20 @@ async def notify_admins(context, text, photo_id=None, lat=None, lon=None, markup
             log.warning("Could not notify admin %s: %s", admin_id, e)
 
 
+async def reply_long(update: Update, text: str):
+    """Send HTML text, split on line breaks to stay under Telegram's 4096 limit."""
+    chunk = ""
+    for line in text.split("\n"):
+        if len(chunk) + len(line) > 3900:
+            await update.message.reply_text(chunk, parse_mode="HTML")
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        await update.message.reply_text(chunk, parse_mode="HTML")
+
+
 def get_flow(context):
-    """Return the in-progress check-in/out flow, or None if missing/expired."""
+    """Return the in-progress check-in/out flow, or None if missing / 'expired'."""
     flow = context.user_data.get("flow")
     if flow and utcnow() - flow["step_started"] > STEP_TIMEOUT:
         context.user_data.pop("flow", None)
@@ -208,8 +156,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     emp = get_employee(update.effective_user.id)
     if not emp:
         context.user_data["awaiting_name"] = True
-        await update.message.reply_text("👋 Welcome! Please type your *full name* to register.",
-                                        parse_mode="Markdown")
+        await update.message.reply_text(
+            "👋 Welcome! Please type your *full name* exactly as on the rota.", parse_mode="Markdown")
     elif emp["status"] == "pending":
         await update.message.reply_text("⏳ Your registration is waiting for admin approval.")
     elif emp["status"] == "blocked":
@@ -221,6 +169,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def register(update: Update, context: ContextTypes.DEFAULT_TYPE, name: str):
     user = update.effective_user
+    name = " ".join(name.split())
     if len(name) < 3 or len(name) > 80:
         await update.message.reply_text("Please send your full name (3–80 characters).")
         return
@@ -231,7 +180,15 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE, name: str
             "VALUES (?,?,?,?,?)",
             (user.id, name, user.username, status, utcnow().isoformat()),
         )
+        # Link to the rota row with the same name, if it is not linked yet
+        staff = conn.execute("SELECT * FROM staff WHERE name_key=? AND telegram_id IS NULL",
+                             (rota.name_key(name),)).fetchone()
+        if staff:
+            conn.execute("UPDATE staff SET telegram_id=? WHERE id=?", (user.id, staff["id"]))
+            name = staff["name"]  # use the spelling from the rota
+            conn.execute("UPDATE employees SET full_name=? WHERE user_id=?", (name, user.id))
     context.user_data.pop("awaiting_name", None)
+    linked = "✅ matched to the rota" if staff else "⚠️ not found on the rota — link it in the dashboard"
     if status == "approved":
         await update.message.reply_text(f"✅ Registered as {name}.", reply_markup=main_menu())
         return
@@ -241,7 +198,8 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE, name: str
         InlineKeyboardButton("⛔ Reject", callback_data=f"block:{user.id}"),
     ]])
     uname = f" (@{user.username})" if user.username else ""
-    await notify_admins(context, f"🆕 New registration\n{name}{uname}\nID: {user.id}", markup=markup)
+    await notify_admins(context, f"🆕 New registration\n{name}{uname}\nID: {user.id}\n{linked}",
+                        markup=markup)
 
 
 async def require_approved(update: Update):
@@ -335,31 +293,47 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await tg_file.download_to_drive(path)
 
     shift = get_open_shift(user.id)
+    rota_line = ""
     with db() as conn:
         if kind == "in":
             if shift:  # checked in from another device in the meantime
                 context.user_data.pop("flow", None)
                 await msg.reply_text("You are already checked in.", reply_markup=main_menu())
                 return
+            info = attendance.checkin_rota_info(conn, user.id, now)
             cur = conn.execute(
                 "INSERT INTO shifts(user_id, in_time, in_lat, in_lon, in_accuracy, in_distance_m, "
-                "in_outside, in_photo, in_photo_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                "in_outside, in_photo, in_photo_id, sched_day, sched_value, late_min) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (user.id, now.isoformat(), flow["lat"], flow["lon"], flow["accuracy"],
-                 flow["dist"], int(flow["outside"]), str(path), photo.file_id),
+                 flow["dist"], int(flow["outside"]), str(path), photo.file_id,
+                 info["day"].isoformat(), info["value"], info["late_min"]),
             )
             shift_id = cur.lastrowid
+            if info["value"] is None:
+                rota_line = ""
+            elif rota.is_working(info["value"]):
+                rota_line = f"\n📅 Rota: {info['value']}"
+                rota_line += (f" — 🟠 late {fmt_minutes(info['late_min'])}" if info["late_min"]
+                              else " — 🟢 on time")
+            else:
+                rota_line = f"\n📅 Rota: {info['value'] or 'no shift'} — 🟣 not scheduled today"
         else:
             if not shift:
                 context.user_data.pop("flow", None)
                 await msg.reply_text("You are not checked in.", reply_markup=main_menu())
                 return
+            early = attendance.checkout_early_min(shift, now)
             conn.execute(
                 "UPDATE shifts SET out_time=?, out_lat=?, out_lon=?, out_accuracy=?, "
-                "out_distance_m=?, out_outside=?, out_photo=?, out_photo_id=? WHERE id=?",
+                "out_distance_m=?, out_outside=?, out_photo=?, out_photo_id=?, early_min=? WHERE id=?",
                 (now.isoformat(), flow["lat"], flow["lon"], flow["accuracy"], flow["dist"],
-                 int(flow["outside"]), str(path), photo.file_id, shift["id"]),
+                 int(flow["outside"]), str(path), photo.file_id, early, shift["id"]),
             )
             shift_id = shift["id"]
+            if shift["sched_value"] and rota.is_working(shift["sched_value"]):
+                rota_line = f"\n📅 Rota: {shift['sched_value']}"
+                rota_line += f" — 🟠 left {fmt_minutes(early)} early" if early else ""
     context.user_data.pop("flow", None)
 
     when = fmt(now.isoformat())
@@ -371,17 +345,12 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         where = f"\n📏 {flow['dist']:.0f} m from office" + (" ⚠️ OUTSIDE" if flow["outside"] else "")
 
     title = "✅ Checked IN" if kind == "in" else "🏁 Checked OUT"
-    await msg.reply_text(f"{title} at {when}{worked}", reply_markup=main_menu())
+    await msg.reply_text(f"{title} at {when}{worked}{rota_line}", reply_markup=main_menu())
     await notify_admins(
         context,
-        f"{title}: {emp['full_name']}\n🕒 {when}{worked}{where}\n#shift{shift_id}",
+        f"{title}: {emp['full_name']}\n🕒 {when}{worked}{rota_line}{where}\n#shift{shift_id}",
         photo_id=photo.file_id, lat=flow["lat"], lon=flow["lon"],
     )
-
-
-async def on_image_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Please send the selfie as a normal *photo*, not as a file.",
-                                    parse_mode="Markdown")
 
 
 async def show_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -404,6 +373,27 @@ async def show_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, reply_markup=main_menu())
 
 
+async def show_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    emp = await require_approved(update)
+    if not emp:
+        return
+    with db() as conn:
+        staff = rota.staff_for_telegram(conn, emp["user_id"])
+        if not staff:
+            await update.message.reply_text(
+                "Your Telegram account is not linked to the rota yet. Please ask your manager.",
+                reply_markup=main_menu())
+            return
+        today = datetime.now(TZ).date()
+        lines = ["📅 <b>Your schedule</b>\n"]
+        for i in range(14):
+            d = today + timedelta(days=i)
+            v = rota.scheduled_value(conn, staff["id"], d) or "—"
+            mark = "👉 " if i == 0 else ""
+            lines.append(f"{mark}<code>{d:%a %d %b}</code>  {html.escape(v)}")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=main_menu())
+
+
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     if context.user_data.get("awaiting_name"):
@@ -418,6 +408,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await begin_flow(update, context, "out")
     elif text == BTN_STATUS:
         await show_status(update, context)
+    elif text == BTN_SCHEDULE:
+        await show_schedule(update, context)
     else:
         flow = context.user_data.get("flow")
         if flow and flow["step"] == "location":
@@ -427,6 +419,39 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Please send a selfie photo.", reply_markup=cancel_kb())
         else:
             await start(update, context)
+
+
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Images sent as files are refused; admins can upload the rota .xlsx here."""
+    doc = update.message.document
+    name = (doc.file_name or "").lower()
+    if name.endswith(".xlsx"):
+        if not is_admin(update):
+            await update.message.reply_text("Only managers can upload the rota.")
+            return
+        if doc.file_size and doc.file_size > 5 * 1024 * 1024:
+            await update.message.reply_text("File too big (max 5 MB).")
+            return
+        data = bytes(await (await doc.get_file()).download_as_bytearray())
+        (UPLOAD_DIR / f"{datetime.now(TZ):%Y%m%d_%H%M%S}_{update.effective_user.id}.xlsx").write_bytes(data)
+        try:
+            with db() as conn:
+                done = rota.import_workbook(conn, data)
+        except ValueError as e:
+            await update.message.reply_text(f"❌ Could not import the rota:\n{e}")
+            return
+        except Exception:
+            log.exception("Rota import failed")
+            await update.message.reply_text("❌ Could not import the rota (unexpected error, see the bot log).")
+            return
+        lines = ["✅ Rota imported:"]
+        for month, n, warnings in done:
+            lines.append(f"• {datetime.strptime(month, '%Y-%m'):%B %Y}: {n} people")
+            lines += [f"   ⚠️ {w}" for w in warnings]
+        await update.message.reply_text("\n".join(lines))
+    elif doc.mime_type and doc.mime_type.startswith("image/"):
+        await update.message.reply_text("Please send the selfie as a normal *photo*, not as a file.",
+                                        parse_mode="Markdown")
 
 
 # --------------------------------------------------------------------------- #
@@ -468,13 +493,16 @@ async def cmd_employees(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await admin_only(update):
         return
     with db() as conn:
-        rows = conn.execute("SELECT * FROM employees ORDER BY status, full_name").fetchall()
+        rows = conn.execute(
+            "SELECT e.*, s.name AS rota_name FROM employees e "
+            "LEFT JOIN staff s ON s.telegram_id = e.user_id ORDER BY e.status, e.full_name").fetchall()
     if not rows:
         await update.message.reply_text("No employees yet.")
         return
     icon = {"approved": "✅", "pending": "⏳", "blocked": "⛔"}
-    lines = [f"{icon.get(r['status'], '?')} {r['full_name']} — `{r['user_id']}`" for r in rows]
-    await update.message.reply_text("👥 Employees\n\n" + "\n".join(lines), parse_mode="Markdown")
+    lines = [f"{icon.get(r['status'], '?')} {html.escape(r['full_name'])} — <code>{r['user_id']}</code>"
+             + ("" if r["rota_name"] else " <i>(not on rota)</i>") for r in rows]
+    await reply_long(update, "👥 Employees\n\n" + "\n".join(lines))
 
 
 async def cmd_set_status(update: Update, context: ContextTypes.DEFAULT_TYPE, status: str):
@@ -499,72 +527,46 @@ async def cmd_block(update, context):
     await cmd_set_status(update, context, "blocked")
 
 
-def local_day_bounds_utc(start_day: date, end_day: date):
-    """Local calendar days [start_day, end_day] -> UTC ISO strings [lo, hi)."""
-    lo = datetime.combine(start_day, datetime.min.time(), TZ).astimezone(timezone.utc)
-    hi = datetime.combine(end_day + timedelta(days=1), datetime.min.time(), TZ).astimezone(timezone.utc)
-    return lo.isoformat(), hi.isoformat()
-
-
-def fetch_shifts(start_day: date, end_day: date):
-    lo, hi = local_day_bounds_utc(start_day, end_day)
-    with db() as conn:
-        return conn.execute(
-            "SELECT s.*, e.full_name FROM shifts s JOIN employees e USING(user_id) "
-            "WHERE s.in_time >= ? AND s.in_time < ? ORDER BY s.in_time",
-            (lo, hi),
-        ).fetchall()
-
-
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/today or /today 2026-12-15 : rota vs. actual for a day."""
     if not await admin_only(update):
         return
-    today = datetime.now(TZ).date()
-    rows = fetch_shifts(today, today)
+    try:
+        day = date.fromisoformat(context.args[0]) if context.args else datetime.now(TZ).date()
+    except ValueError:
+        await update.message.reply_text("Usage: /today [YYYY-MM-DD]")
+        return
     with db() as conn:
-        approved = conn.execute(
-            "SELECT full_name, user_id FROM employees WHERE status='approved' ORDER BY full_name"
-        ).fetchall()
-    seen = {r["user_id"] for r in rows}
-    lines = [f"📅 Today — {today:%d %b %Y}\n"]
-    for r in rows:
-        flag = " ⚠️" if r["in_outside"] or r["out_outside"] else ""
-        out = fmt(r["out_time"], False) if r["out_time"] else "still in 🟢"
-        lines.append(f"• {r['full_name']}: {fmt(r['in_time'], False)} → {out}{flag}  #shift{r['id']}")
-    absent = [a["full_name"] for a in approved if a["user_id"] not in seen]
-    if absent:
-        lines.append("\n❌ Not checked in: " + ", ".join(absent))
-    await update.message.reply_text("\n".join(lines))
-
-
-def build_report_csv(start_day: date, end_day: date) -> bytes:
-    rows = fetch_shifts(start_day, end_day)
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["Shift ID", "Employee", "Telegram ID", "Date", "Check In", "Check Out", "Hours",
-                "In Location", "In Distance (m)", "In Outside Office",
-                "Out Location", "Out Distance (m)", "Out Outside Office",
-                "In Photo", "Out Photo"])
-    for r in rows:
-        hours = ""
-        if r["out_time"]:
-            secs = (datetime.fromisoformat(r["out_time"]) - datetime.fromisoformat(r["in_time"])).total_seconds()
-            hours = f"{secs / 3600:.2f}"
-        dist = lambda v: f"{v:.0f}" if v is not None else ""
-        w.writerow([
-            r["id"], r["full_name"], r["user_id"],
-            local(r["in_time"]).strftime("%Y-%m-%d"),
-            local(r["in_time"]).strftime("%H:%M:%S"),
-            local(r["out_time"]).strftime("%Y-%m-%d %H:%M:%S") if r["out_time"] else "",
-            hours,
-            maps_link(r["in_lat"], r["in_lon"]), dist(r["in_distance_m"]),
-            "YES" if r["in_outside"] else "",
-            maps_link(r["out_lat"], r["out_lon"]), dist(r["out_distance_m"]),
-            "YES" if r["out_outside"] else "",
-            r["in_photo"] or "", r["out_photo"] or "",
-        ])
-    # UTF-8 BOM so Excel opens Arabic names correctly
-    return buf.getvalue().encode("utf-8-sig")
+        rows = attendance.day_status(conn, day)
+    if not rows:
+        await update.message.reply_text(f"No rota and no check-ins for {day:%d %b %Y}.")
+        return
+    lines = [f"📅 {day:%A %d %b %Y}\n"]
+    order = ["absent", "late", "due", "on_time", "extra", "upcoming", "off"]
+    for st in order:
+        group = [r for r in rows if r["status"] == st]
+        if not group or st == "off":
+            continue
+        label, emoji = attendance.STATUS[st]
+        lines.append(f"{emoji} <b>{label}</b> ({len(group)})")
+        for r in group:
+            s = r["shift"]
+            detail = r["value"] or ""
+            if s:
+                detail += f" | in {fmt(s['in_time'], False)}"
+                detail += f" out {fmt(s['out_time'], False)}" if s["out_time"] else " (still in)"
+                if s["late_min"]:
+                    detail += f" | late {fmt_minutes(s['late_min'])}"
+                if s["early_min"]:
+                    detail += f" | left {fmt_minutes(s['early_min'])} early"
+                if s["in_outside"] or s["out_outside"]:
+                    detail += " ⚠️"
+            lines.append(f"  • {html.escape(r['name'])} — {html.escape(detail.strip(' |'))}")
+        lines.append("")
+    off = sum(1 for r in rows if r["status"] == "off")
+    if off:
+        lines.append(f"⚫ Off / not scheduled: {off}")
+    await reply_long(update, "\n".join(lines))
 
 
 async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -584,7 +586,8 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await update.message.reply_text("Dates must look like 2026-12-01.\nUsage: /report [from] [to]")
         return
-    data = build_report_csv(start_day, end_day)
+    with db() as conn:
+        data = attendance.build_report_csv(conn, start_day, end_day)
     await update.message.reply_document(
         document=io.BytesIO(data),
         filename=f"attendance_{start_day}_{end_day}.csv",
@@ -592,17 +595,32 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_rota(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/rota or /rota 2027-01 : download the month's rota as Excel (to edit and send back)."""
+    if not await admin_only(update):
+        return
+    month = context.args[0] if context.args else f"{datetime.now(TZ):%Y-%m}"
+    if not rota.valid_month(month):
+        await update.message.reply_text("Usage: /rota [YYYY-MM]")
+        return
+    with db() as conn:
+        data = rota.export_month(conn, month)
+    await update.message.reply_document(
+        document=io.BytesIO(data), filename=f"ROTA_{month}.xlsx",
+        caption=f"📅 Rota {month}. Edit it in Excel and send the file back here to update it.")
+
+
 async def cmd_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/photo <shift_id> -> resend the check-in and check-out selfies and locations."""
     if not await admin_only(update):
         return
-    if not context.args or not context.args[0].lstrip("#shift").isdigit():
+    arg = context.args[0].removeprefix("#").removeprefix("shift") if context.args else ""
+    if not arg.isdigit():
         await update.message.reply_text("Usage: /photo <shift_id>")
         return
-    sid = int(context.args[0].lstrip("#shift"))
     with db() as conn:
         r = conn.execute("SELECT s.*, e.full_name FROM shifts s JOIN employees e USING(user_id) "
-                         "WHERE s.id=?", (sid,)).fetchone()
+                         "WHERE s.id=?", (int(arg),)).fetchone()
     if not r:
         await update.message.reply_text("Shift not found.")
         return
@@ -611,20 +629,23 @@ async def cmd_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_photo(
                 r[f"{kind}_photo_id"],
                 caption=f"{r['full_name']} — check {kind} {fmt(r[f'{kind}_time'])}\n"
-                        f"{maps_link(r[f'{kind}_lat'], r[f'{kind}_lon'])}")
+                        f"{attendance.maps_link(r[f'{kind}_lat'], r[f'{kind}_lon'])}")
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = ("Employees: use the buttons ✅ Check In / 🏁 Check Out / 📋 My Status.\n"
+    text = ("Employees: use the buttons ✅ Check In / 🏁 Check Out / 📋 My Status / 📅 My Schedule.\n"
             "Each check needs your live location and a selfie.")
     if is_admin(update):
         text += ("\n\nAdmin commands:\n"
-                 "/today — who is in today\n"
+                 "/today [date] — rota vs. who came in\n"
                  "/report [from] [to] — CSV export (default: this month)\n"
+                 "/rota [YYYY-MM] — download the month's rota as Excel\n"
+                 "Send a rota .xlsx file here to upload it\n"
                  "/photo <shift_id> — show selfies of a shift\n"
                  "/employees — list staff and IDs\n"
                  "/approve <id> · /block <id>\n"
-                 "/myid — show your Telegram ID")
+                 "/myid — show your Telegram ID\n"
+                 f"\nDashboard: http://<spark-ip>:{DASHBOARD_PORT}")
     await update.message.reply_text(text)
 
 
@@ -646,6 +667,7 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("myid", cmd_myid))
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("report", cmd_report))
+    app.add_handler(CommandHandler("rota", cmd_rota))
     app.add_handler(CommandHandler("photo", cmd_photo))
     app.add_handler(CommandHandler("employees", cmd_employees))
     app.add_handler(CommandHandler("approve", cmd_approve))
@@ -653,7 +675,7 @@ def build_app() -> Application:
     app.add_handler(CallbackQueryHandler(on_admin_button, pattern=r"^(approve|block):\d+$"))
     app.add_handler(MessageHandler(private & filters.LOCATION & filters.UpdateType.MESSAGE, on_location))
     app.add_handler(MessageHandler(private & filters.PHOTO, on_photo))
-    app.add_handler(MessageHandler(private & filters.Document.IMAGE, on_image_document))
+    app.add_handler(MessageHandler(private & filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
     return app

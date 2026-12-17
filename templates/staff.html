@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}Staff{% endblock %}
+{% block body %}
+<div class="toolbar"><h1>Staff</h1></div>
+<p class="muted" style="margin-top:-6px">Each person on the rota must be linked to their Telegram account, so the bot knows their shifts.
+  Names that match exactly are linked automatically.</p>
+
+<div class="card table-wrap" style="margin-bottom:24px">
+<table class="list">
+  <tr><th>Name on rota</th><th>Last rota month</th><th>Telegram account</th><th></th></tr>
+  {% for p in people %}
+  <tr>
+    <td><b>{{ p.name }}</b></td>
+    <td class="muted">{{ p.last_month or '—' }}</td>
+    <td>
+      <form method="post" action="{{ url_for('staff_link') }}" style="display:flex;gap:8px;align-items:center">
+        <input type="hidden" name="staff_id" value="{{ p.id }}">
+        <select name="telegram_id" onchange="this.form.submit()">
+          <option value="">— not linked —</option>
+          {% for a in accounts if a.status != 'blocked' or a.user_id == p.telegram_id %}
+            <option value="{{ a.user_id }}" {{ 'selected' if a.user_id == p.telegram_id }}>
+              {{ a.full_name }}{% if a.username %} (@{{ a.username }}){% endif %}{% if a.staff_id and a.staff_id != p.id %} — linked to {{ a.staff_name }}{% endif %}{% if a.status == 'pending' %} — pending{% endif %}
+            </option>
+          {% endfor %}
+        </select>
+        {% if not p.telegram_id %}<span class="chip s-late">not linked</span>{% endif %}
+      </form>
+    </td>
+    <td>{% if not p.last_month %}
+      <form method="post" action="{{ url_for('staff_delete') }}" onsubmit="return confirm('Remove ' + {{ p.name|tojson|forceescape }} + '?')">
+        <input type="hidden" name="staff_id" value="{{ p.id }}"><button class="btn small danger">Remove</button></form>
+    {% endif %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="4" class="muted">Nobody yet. Upload or create a rota first.</td></tr>
+  {% endfor %}
+</table>
+</div>
+
+<h1 style="font-size:16px;margin-bottom:10px">Telegram accounts</h1>
+<div class="card table-wrap">
+<table class="list">
+  <tr><th>Registered name</th><th>Telegram</th><th>Status</th><th>On rota as</th><th></th></tr>
+  {% for a in accounts %}
+  <tr>
+    <td><b>{{ a.full_name }}</b></td>
+    <td class="muted small">{% if a.username %}@{{ a.username }} · {% endif %}{{ a.user_id }}</td>
+    <td><span class="chip {{ {'approved':'s-on_time','pending':'s-due','blocked':'s-absent'}[a.status] }}">{{ a.status }}</span></td>
+    <td>{{ a.staff_name or '—' }}</td>
+    <td style="white-space:nowrap">
+      {% for st, label in [('approved', 'Approve'), ('blocked', 'Block')] if a.status != st %}
+      <form method="post" action="{{ url_for('account_status') }}" style="display:inline">
+        <input type="hidden" name="user_id" value="{{ a.user_id }}"><input type="hidden" name="status" value="{{ st }}">
+        <button class="btn small {{ 'danger' if st == 'blocked' }}">{{ label }}</button></form>
+      {% endfor %}
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="5" class="muted">Nobody has registered in the Telegram bot yet.</td></tr>
+  {% endfor %}
+</table>
+</div>
+{% endblock %}
